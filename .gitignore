@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+build/
+dist/
+
+# IDE
+.idea/
+
+# Project Specific
+*.sqlite
+sessions/
+temp_uploads/
+
+# OS specific
+.DS_Store
+
+# TDLib (if downloaded locally)
+*.dylib
+*.so
+*.dll
+tdlib/
