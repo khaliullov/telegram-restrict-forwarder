@@ -74,12 +74,12 @@ class RestrictedForwarder:
                 ids_to_try.append(int(f"-100{potential_id}"))
                 ids_to_try.append(-potential_id)
             for cid in ids_to_try:
-                r = self.tg.get_chat(cid);
+                r = self.tg.get_chat(cid)
                 r.wait()
                 if not r.error:
                     title = r.update.get('title', str(cid))
                     cursor.execute('INSERT OR REPLACE INTO chats VALUES (?, ?)', (title, cid))
-                    self.conn.commit();
+                    self.conn.commit()
                     return cid
         except ValueError:
             pass
@@ -93,23 +93,23 @@ class RestrictedForwarder:
             if r.error or not r.update or not r.update.get('chat_ids'): break
             for cid in r.update['chat_ids']:
                 if str(cid) == name or str(cid).replace("-100", "") == name:
-                    c = self.tg.get_chat(cid);
+                    c = self.tg.get_chat(cid)
                     c.wait()
                     title = c.update.get('title', str(cid)) if c.update else str(cid)
                     cursor.execute('INSERT OR REPLACE INTO chats VALUES (?, ?)', (title, cid))
-                    self.conn.commit();
+                    self.conn.commit()
                     return cid
-                c = self.tg.get_chat(cid);
+                c = self.tg.get_chat(cid)
                 c.wait()
                 if c.update and c.update.get('title') == name:
                     cursor.execute('INSERT OR REPLACE INTO chats VALUES (?, ?)', (name, cid))
-                    self.conn.commit();
+                    self.conn.commit()
                     return cid
                 offset_chat_id = cid
                 if c.update and c.update.get('positions'):
                     offset_order = c.update['positions'][0].get('order', 0)
             if len(r.update['chat_ids']) < 100: break
-        print(f"Chat '{name}' not found.");
+        print(f"Chat '{name}' not found.")
         sys.exit(1)
 
     def find_latest_msg_id(self):
