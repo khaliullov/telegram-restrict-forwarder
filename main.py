@@ -48,6 +48,7 @@ class RestrictedForwarder:
 
         print(f"Source ID: {self.source_id}")
         print(f"Target ID: {self.target_id}")
+        print(f"Chat Pair Key: {self.chat_pair_key}")
 
         self.read_limit = read_limit
         self.write_limit = write_limit
@@ -55,8 +56,21 @@ class RestrictedForwarder:
     def init_db(self):
         cursor = self.conn.cursor()
         cursor.execute('''CREATE TABLE IF NOT EXISTS messages (
-            source_msg_id INTEGER, target_msg_id INTEGER, chat_pair TEXT,
-            raw_json TEXT, PRIMARY KEY (source_msg_id, chat_pair))''')
+            source_msg_id INTEGER, 
+            target_msg_id INTEGER DEFAULT 0, 
+            chat_pair TEXT,
+            raw_json TEXT, 
+            media_album_id TEXT DEFAULT '0',
+            PRIMARY KEY (source_msg_id, chat_pair))''')
+
+        cursor.execute("PRAGMA table_info(messages)")
+        cols = [column[1] for column in cursor.fetchall()]
+        if 'media_album_id' not in cols:
+            cursor.execute("ALTER TABLE messages ADD COLUMN media_album_id TEXT DEFAULT '0'")
+        if 'raw_json' not in cols:
+            cursor.execute("ALTER TABLE messages ADD COLUMN raw_json TEXT")
+
+        cursor.execute("UPDATE messages SET target_msg_id = 0 WHERE target_msg_id IS NULL")
         cursor.execute('''CREATE TABLE IF NOT EXISTS chats (
             title TEXT PRIMARY KEY, chat_id INTEGER)''')
         self.conn.commit()
@@ -113,10 +127,12 @@ class RestrictedForwarder:
         sys.exit(1)
 
     def find_latest_msg_id(self):
-        r = self.tg.get_chat_history(chat_id=self.source_id, limit=1)
-        r.wait()
-        if r.update and r.update.get('messages'):
-            return r.update['messages'][0]['id']
+        for attempt in range(3):
+            r = self.tg.get_chat_history(chat_id=self.source_id, limit=1)
+            r.wait()
+            if not r.error and r.update and r.update.get('messages'):
+                return r.update['messages'][0]['id']
+            time.sleep(2)
         return 0
 
     def wait_for_delivery(self, chat_id, message_ids, is_text=False):
@@ -604,14 +620,18 @@ class RestrictedForwarder:
 
         if not last_id:
             last_id = self.find_latest_msg_id()
-            if not last_id: return
+            if not last_id:
+                print("   ⚠️ Source chat appears empty or inaccessible.")
+                return
             r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': last_id})
             r.wait()
-            if r.update:
-                cursor.execute('INSERT OR IGNORE INTO messages VALUES (?, 0, ?, ?)',
-                               (last_id, self.chat_pair_key, json.dumps(r.update)))
+            if not r.error:
+                cursor.execute(
+                    'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
+                    (last_id, 0, self.chat_pair_key, json.dumps(r.update), str(r.update.get('media_group_id', '0'))))
                 self.conn.commit()
                 first_id = last_id
+                print(f"   Initialized DB with latest message: {last_id}")
 
         print(f"--- READING PHASE ---")
         read_count, cur_last = 0, last_id
@@ -623,32 +643,31 @@ class RestrictedForwarder:
             msgs = sorted([m for m in r.update.get('messages', []) if m['id'] > cur_last], key=lambda x: x['id'])
             if not msgs: break
             for m in msgs:
-                cursor.execute('INSERT OR IGNORE INTO messages VALUES (?, 0, ?, ?)',
-                               (m['id'], self.chat_pair_key, json.dumps(m)))
-                cur_last = m['id']
-                read_count += 1
+                cursor.execute(
+                    'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
+                    (m['id'], 0, self.chat_pair_key, json.dumps(m), str(m.get('media_group_id', '0'))))
+                cur_last, read_count = m['id'], read_count + 1
             self.conn.commit()
-            print(f"Read new: {read_count}")
+            print(f"   Read new: {read_count}")
 
         print(f"--- BACKFILL PHASE ---")
-        history_count = 0
-        current_first_id = first_id
-        while self.read_limit == 0 or (read_count + history_count) < self.read_limit:
+        hist_count, cur_first = 0, first_id
+        while self.read_limit == 0 or (read_count + hist_count) < self.read_limit:
             limit = 100
-            r = self.tg.get_chat_history(chat_id=self.source_id, from_message_id=current_first_id, limit=limit,
+            r = self.tg.get_chat_history(chat_id=self.source_id, from_message_id=cur_first, limit=limit,
                                          offset=0)
             r.wait()
             if r.error or not r.update: break
-            msgs = sorted([m for m in r.update.get('messages', []) if m['id'] < current_first_id],
-                          key=lambda x: x['id'], reverse=True)
+            msgs = sorted([m for m in r.update.get('messages', []) if m['id'] < cur_first], key=lambda x: x['id'],
+                          reverse=True)
             if not msgs: break
             for m in msgs:
-                cursor.execute('INSERT OR IGNORE INTO messages VALUES (?, 0, ?, ?)',
-                               (m['id'], self.chat_pair_key, json.dumps(m)))
-                current_first_id = m['id']
-                history_count += 1
+                cursor.execute(
+                    'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
+                    (m['id'], 0, self.chat_pair_key, json.dumps(m), str(m.get('media_group_id', '0'))))
+                cur_first, hist_count = m['id'], hist_count + 1
             self.conn.commit()
-            print(f"Backfilled old: {history_count}")
+            print(f"   Backfilled old: {hist_count}")
 
     def write_phase(self):
         if self.write_limit == -1:
