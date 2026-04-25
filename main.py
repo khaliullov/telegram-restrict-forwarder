@@ -5,6 +5,8 @@ from telegram.client import Telegram
 
 
 class RestrictedForwarder:
+    CHANNEL_MESSAGE_ID_STEP = 1 << 20
+
     def __init__(self, api_id, api_hash, phone, source_name, target_name, read_limit, write_limit):
         self.phone = phone.strip('+')
         self.db_path = f"{self.phone}.sqlite"
@@ -74,6 +76,42 @@ class RestrictedForwarder:
         cursor.execute('''CREATE TABLE IF NOT EXISTS chats (
             title TEXT PRIMARY KEY, chat_id INTEGER)''')
         self.conn.commit()
+
+    def store_message(self, msg):
+        cursor = self.conn.cursor()
+        cursor.execute(
+            'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
+            (msg['id'], 0, self.chat_pair_key, json.dumps(msg), str(msg.get('media_album_id', '0')))
+        )
+        return cursor.rowcount > 0
+
+    def probe_missing_messages(self, start_id, end_id):
+        """Probe channel IDs that TDLib history may skip, such as collapsed album items."""
+        if end_id <= start_id:
+            return 0
+
+        gap = end_id - start_id
+        if gap <= self.CHANNEL_MESSAGE_ID_STEP:
+            return 0
+
+        recovered = 0
+        cursor = self.conn.cursor()
+        msg_id = start_id + self.CHANNEL_MESSAGE_ID_STEP
+        while msg_id < end_id:
+            r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': msg_id})
+            r.wait()
+            if not r.error and r.update:
+                cursor.execute(
+                    'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
+                    (r.update['id'], 0, self.chat_pair_key, json.dumps(r.update), str(r.update.get('media_album_id', '0')))
+                )
+                recovered += cursor.rowcount
+            msg_id += self.CHANNEL_MESSAGE_ID_STEP
+
+        if recovered:
+            self.conn.commit()
+            print(f"   Recovered hidden messages in gap: {recovered}")
+        return recovered
 
     def get_or_find_chat_id(self, name):
         cursor = self.conn.cursor()
@@ -547,6 +585,7 @@ class RestrictedForwarder:
         # Build input contents, keeping track of which source IDs are included
         items = []
         sent_src_ids = []
+        album_caption = None
         for i, sid in enumerate(src_ids):
             r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': sid})
             r.wait()
@@ -557,7 +596,15 @@ class RestrictedForwarder:
             if not imc:
                 print(f"   ⚠️ Skipping {sid} – could not build content")
                 continue
-            if i > 0 and 'caption' in imc:
+
+            if 'caption' in imc:
+                caption = imc.get('caption') or {'@type': 'formattedText', 'text': '', 'entities': []}
+                if not album_caption and caption.get('text', '').strip():
+                    album_caption = {
+                        '@type': 'formattedText',
+                        'text': caption.get('text', ''),
+                        'entities': caption.get('entities') or []
+                    }
                 imc['caption'] = {'@type': 'formattedText', 'text': '', 'entities': []}
             items.append(imc)
             sent_src_ids.append(sid)
@@ -565,6 +612,9 @@ class RestrictedForwarder:
         if not items:
             print("❌ No valid items to send in album")
             return None
+
+        if album_caption and 'caption' in items[0]:
+            items[0]['caption'] = album_caption
 
         res = self.tg.call_method('sendMessageAlbum', {
             'chat_id': self.target_id,
@@ -601,6 +651,21 @@ class RestrictedForwarder:
             return msgs[0]['id']
         return None
 
+    def delete_target_messages(self, message_ids):
+        if not message_ids:
+            return True
+
+        res = self.tg.call_method('deleteMessages', {
+            'chat_id': self.target_id,
+            'message_ids': message_ids,
+            'revoke': True
+        })
+        res.wait()
+        if res.error:
+            print(f"❌ deleteMessages error: {res.error_info}")
+            return False
+        return True
+
     @staticmethod
     def _format_size(size_bytes):
         if size_bytes < 1024:
@@ -626,29 +691,55 @@ class RestrictedForwarder:
             r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': last_id})
             r.wait()
             if not r.error:
-                cursor.execute(
-                    'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
-                    (last_id, 0, self.chat_pair_key, json.dumps(r.update), str(r.update.get('media_group_id', '0'))))
+                self.store_message(r.update)
                 self.conn.commit()
                 first_id = last_id
                 print(f"   Initialized DB with latest message: {last_id}")
 
         print(f"--- READING PHASE ---")
-        read_count, cur_last = 0, last_id
-        while self.read_limit == 0 or read_count < self.read_limit:
+        # TDLib history is returned newest -> oldest. To find unseen messages,
+        # walk backward from the current chat head until we reach the latest ID
+        # already stored in SQLite.
+        read_count = 0
+        history_cursor = 0
+        reached_known_boundary = False
+        while (self.read_limit == 0 or read_count < self.read_limit) and not reached_known_boundary:
             limit = 100 if self.read_limit == 0 else min(100, self.read_limit - read_count)
-            r = self.tg.get_chat_history(chat_id=self.source_id, from_message_id=cur_last, limit=limit, offset=-limit)
+            r = self.tg.get_chat_history(chat_id=self.source_id, from_message_id=history_cursor, limit=limit)
             r.wait()
-            if r.error or not r.update: break
-            msgs = sorted([m for m in r.update.get('messages', []) if m['id'] > cur_last], key=lambda x: x['id'])
-            if not msgs: break
-            for m in msgs:
-                cursor.execute(
-                    'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
-                    (m['id'], 0, self.chat_pair_key, json.dumps(m), str(m.get('media_group_id', '0'))))
-                cur_last, read_count = m['id'], read_count + 1
-            self.conn.commit()
-            print(f"   Read new: {read_count}")
+            if r.error or not r.update:
+                break
+
+            batch = r.update.get('messages', [])
+            if not batch:
+                break
+
+            new_msgs = [m for m in batch if m['id'] > last_id]
+            highest_seen_id = last_id
+            for m in sorted(new_msgs, key=lambda x: x['id']):
+                if m['id'] > highest_seen_id + self.CHANNEL_MESSAGE_ID_STEP:
+                    read_count += self.probe_missing_messages(highest_seen_id, m['id'])
+
+                if self.store_message(m):
+                    read_count += 1
+                highest_seen_id = max(highest_seen_id, m['id'])
+
+            if new_msgs:
+                self.conn.commit()
+                print(f"   Read new: {read_count}")
+
+            # If this batch contains any already-known message, we've reached the boundary.
+            if any(m['id'] <= last_id for m in batch):
+                reached_known_boundary = True
+                break
+
+            if len(batch) < limit:
+                break
+
+            oldest_in_batch = min(m['id'] for m in batch)
+            if oldest_in_batch == history_cursor:
+                break
+            history_cursor = oldest_in_batch
 
         print(f"--- BACKFILL PHASE ---")
         hist_count, cur_first = 0, first_id
@@ -664,7 +755,7 @@ class RestrictedForwarder:
             for m in msgs:
                 cursor.execute(
                     'INSERT OR IGNORE INTO messages (source_msg_id, target_msg_id, chat_pair, raw_json, media_album_id) VALUES (?, ?, ?, ?, ?)',
-                    (m['id'], 0, self.chat_pair_key, json.dumps(m), str(m.get('media_group_id', '0'))))
+                    (m['id'], 0, self.chat_pair_key, json.dumps(m), str(m.get('media_album_id', '0'))))
                 cur_first, hist_count = m['id'], hist_count + 1
             self.conn.commit()
             print(f"   Backfilled old: {hist_count}")
