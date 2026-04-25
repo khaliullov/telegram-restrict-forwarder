@@ -686,21 +686,59 @@ class RestrictedForwarder:
         while i < len(rows) and (self.write_limit == 0 or sent_count < self.write_limit):
             src_id, raw_json = rows[i]
             msg = json.loads(raw_json)
-            album_id = msg.get("media_album_id", 0)
 
-            if album_id != 0:
+            ctype = msg.get('content', {}).get('@type', '')
+            if not ctype.startswith('message') or ctype in ('messageChatSetTTL', 'messageCustomService', 'messageGameScore', 'messageSupergroupChatCreate', 'messageChatJoinByLink', 'messageChatAddMembers', 'messageChatDeleteMember', 'messagePinMessage', 'messagePoll', 'messageWebAppDataSent', 'messageWebAppDataReceived'):
+                print(f"   ⏭️ Skipping system/unsupported message {src_id} ({ctype})")
+                cursor.execute('UPDATE messages SET target_msg_id = -1 WHERE source_msg_id = ? AND chat_pair = ?', (src_id, self.chat_pair_key))
+                self.conn.commit()
+                i += 1
+                continue
+
+            album_id = str(msg.get("media_album_id", "0"))
+
+            if album_id != "0":
                 group = [src_id]
                 j = i + 1
+
                 while j < len(rows):
                     next_id, next_raw = rows[j]
-                    if json.loads(next_raw).get("media_album_id", 0) == album_id:
+                    next_msg = json.loads(next_raw)
+
+                    next_album = str(next_msg.get("media_album_id", "0"))
+
+                    if next_album == album_id:
                         group.append(next_id)
                         j += 1
                     else:
                         break
 
+                cursor.execute(
+                    'SELECT source_msg_id, target_msg_id FROM messages WHERE chat_pair=? AND media_album_id=? ORDER BY source_msg_id ASC',
+                    (self.chat_pair_key, album_id)
+                )
+                album_rows = cursor.fetchall()
+                full_group = [sid for sid, _ in album_rows]
+                sent_target_ids = [tid for _, tid in album_rows if tid > 0]
+                unsent_count = sum(1 for _, tid in album_rows if tid == 0)
+
+                if sent_target_ids and unsent_count:
+                    print(f"♻️ Partial album {album_id}: deleting {len(sent_target_ids)} sent items and retrying full album")
+                    if not self.delete_target_messages(sent_target_ids):
+                        i = j
+                        continue
+                    cursor.execute(
+                        'UPDATE messages SET target_msg_id = 0 WHERE chat_pair=? AND media_album_id=?',
+                        (self.chat_pair_key, album_id)
+                    )
+                    self.conn.commit()
+                    group = full_group
+
+                print(f"📚 Album {album_id}: {len(group)} items")
+
                 if self.send_album(group):
                     sent_count += 1
+
                 i = j
             else:
                 if self.replicate_message(src_id):
