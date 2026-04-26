@@ -164,10 +164,33 @@ class RestrictedForwarder:
         print(f"Chat '{name}' not found.")
         sys.exit(1)
 
+    def get_chat_history_with_retries(self, from_message_id=0, limit=100, offset=0, attempts=4, retry_on_empty=False,
+                                      label="history"):
+        last_response = None
+        for attempt in range(1, attempts + 1):
+            r = self.tg.get_chat_history(
+                chat_id=self.source_id,
+                from_message_id=from_message_id,
+                limit=limit,
+                offset=offset
+            )
+            r.wait()
+            last_response = r
+
+            has_messages = bool(r.update and r.update.get('messages'))
+            if not r.error and r.update and (has_messages or not retry_on_empty):
+                return r
+
+            if attempt < attempts:
+                reason = "empty batch" if not r.error else f"error: {r.error_info if hasattr(r, 'error_info') else r.error}"
+                print(f"   ⏳ Retry {label} ({attempt}/{attempts - 1}) after {reason}")
+                time.sleep(attempt)
+
+        return last_response
+
     def find_latest_msg_id(self):
         for attempt in range(3):
-            r = self.tg.get_chat_history(chat_id=self.source_id, limit=1)
-            r.wait()
+            r = self.get_chat_history_with_retries(limit=1, attempts=3, retry_on_empty=True, label="latest")
             if not r.error and r.update and r.update.get('messages'):
                 return r.update['messages'][0]['id']
             time.sleep(2)
@@ -705,8 +728,13 @@ class RestrictedForwarder:
         reached_known_boundary = False
         while (self.read_limit == 0 or read_count < self.read_limit) and not reached_known_boundary:
             limit = 100 if self.read_limit == 0 else min(100, self.read_limit - read_count)
-            r = self.tg.get_chat_history(chat_id=self.source_id, from_message_id=history_cursor, limit=limit)
-            r.wait()
+            r = self.get_chat_history_with_retries(
+                from_message_id=history_cursor,
+                limit=limit,
+                attempts=4,
+                retry_on_empty=(history_cursor == 0),
+                label="read"
+            )
             if r.error or not r.update:
                 break
 
@@ -745,9 +773,14 @@ class RestrictedForwarder:
         hist_count, cur_first = 0, first_id
         while self.read_limit == 0 or (read_count + hist_count) < self.read_limit:
             limit = 100
-            r = self.tg.get_chat_history(chat_id=self.source_id, from_message_id=cur_first, limit=limit,
-                                         offset=0)
-            r.wait()
+            r = self.get_chat_history_with_retries(
+                from_message_id=cur_first,
+                limit=limit,
+                offset=0,
+                attempts=3,
+                retry_on_empty=False,
+                label="backfill"
+            )
             if r.error or not r.update: break
             msgs = sorted([m for m in r.update.get('messages', []) if m['id'] < cur_first], key=lambda x: x['id'],
                           reverse=True)
