@@ -85,19 +85,20 @@ class RestrictedForwarder:
         )
         return cursor.rowcount > 0
 
-    def probe_missing_messages(self, start_id, end_id):
+    def probe_missing_messages(self, start_id, end_id, include_end=False):
         """Probe channel IDs that TDLib history may skip, such as collapsed album items."""
         if end_id <= start_id:
             return 0
 
         gap = end_id - start_id
-        if gap <= self.CHANNEL_MESSAGE_ID_STEP:
+        if gap < self.CHANNEL_MESSAGE_ID_STEP:
             return 0
 
         recovered = 0
         cursor = self.conn.cursor()
         msg_id = start_id + self.CHANNEL_MESSAGE_ID_STEP
-        while msg_id < end_id:
+        boundary = end_id if include_end else end_id - 1
+        while msg_id <= boundary:
             r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': msg_id})
             r.wait()
             if not r.error and r.update:
@@ -195,6 +196,24 @@ class RestrictedForwarder:
                 return r.update['messages'][0]['id']
             time.sleep(2)
         return 0
+
+    def open_chat_for_sync(self, warmup_seconds=2):
+        res = self.tg.call_method('openChat', {'chat_id': self.source_id})
+        res.wait()
+        if res.error:
+            print(f"   ⚠️ openChat error: {res.error_info}")
+            return False
+
+        # Give TDLib a brief moment to subscribe and receive fresh channel updates.
+        if warmup_seconds > 0:
+            time.sleep(warmup_seconds)
+        return True
+
+    def close_chat_after_sync(self):
+        res = self.tg.call_method('closeChat', {'chat_id': self.source_id})
+        res.wait()
+        if res.error:
+            print(f"   ⚠️ closeChat error: {res.error_info}")
 
     def wait_for_delivery(self, chat_id, message_ids, is_text=False):
         """
@@ -720,10 +739,21 @@ class RestrictedForwarder:
                 print(f"   Initialized DB with latest message: {last_id}")
 
         print(f"--- READING PHASE ---")
+        latest_visible_id = self.find_latest_msg_id()
+        if latest_visible_id and latest_visible_id > last_id:
+            recovered_now = self.probe_missing_messages(last_id, latest_visible_id, include_end=True)
+            if recovered_now:
+                read_count = recovered_now
+                last_id = max(last_id, latest_visible_id)
+                print(f"   Head recovery found: {recovered_now}")
+            else:
+                read_count = 0
+        else:
+            read_count = 0
+
         # TDLib history is returned newest -> oldest. To find unseen messages,
         # walk backward from the current chat head until we reach the latest ID
         # already stored in SQLite.
-        read_count = 0
         history_cursor = 0
         reached_known_boundary = False
         while (self.read_limit == 0 or read_count < self.read_limit) and not reached_known_boundary:
@@ -871,9 +901,15 @@ class RestrictedForwarder:
             time.sleep(1)
 
     def run(self):
-        self.read_phase()
-        self.write_phase()
-        self.tg.stop()
+        opened_for_sync = False
+        try:
+            opened_for_sync = self.open_chat_for_sync()
+            self.read_phase()
+            self.write_phase()
+        finally:
+            if opened_for_sync:
+                self.close_chat_after_sync()
+            self.tg.stop()
 
 
 if __name__ == "__main__":
