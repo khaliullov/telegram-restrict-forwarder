@@ -215,6 +215,28 @@ class RestrictedForwarder:
         if res.error:
             print(f"   ⚠️ closeChat error: {res.error_info}")
 
+    def find_text_message_in_target(self, text, attempts=5, limit=20):
+        needle = (text or "").strip()
+        if not needle:
+            return None
+
+        for attempt in range(1, attempts + 1):
+            r = self.tg.get_chat_history(chat_id=self.target_id, limit=limit)
+            r.wait()
+            if not r.error and r.update:
+                for msg in r.update.get('messages', []):
+                    if not msg.get('is_outgoing'):
+                        continue
+                    content = msg.get('content', {})
+                    if content.get('@type') != 'messageText':
+                        continue
+                    msg_text = (content.get('text') or {}).get('text', '').strip()
+                    if msg_text == needle:
+                        return msg.get('id')
+            if attempt < attempts:
+                time.sleep(attempt)
+        return None
+
     def wait_for_delivery(self, chat_id, message_ids, is_text=False):
         """
         Wait until sent messages are fully delivered.
@@ -619,6 +641,19 @@ class RestrictedForwarder:
             self.conn.commit()
             print(f"   ✅ Recorded: {src_msg_id} -> {target_id}")
             return target_id
+
+        if imc['@type'] == 'inputMessageText':
+            text_value = ((imc.get('text') or {}).get('text') or '').strip()
+            resolved_target_id = self.find_text_message_in_target(text_value)
+            if resolved_target_id:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    'UPDATE messages SET target_msg_id = ? WHERE source_msg_id = ? AND chat_pair = ?',
+                    (resolved_target_id, src_msg_id, self.chat_pair_key)
+                )
+                self.conn.commit()
+                print(f"   ✅ Resolved text send: {src_msg_id} -> {resolved_target_id}")
+                return resolved_target_id
         return None
 
     def send_album(self, src_ids):
