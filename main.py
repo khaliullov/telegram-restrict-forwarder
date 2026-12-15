@@ -1,6 +1,6 @@
 #!./.venv/bin/python3
 
-import sys, sqlite3, time, argparse, json, os, shutil
+import sys, sqlite3, time, argparse, json, os, shutil, threading, re
 from telegram.client import Telegram
 
 
@@ -54,6 +54,27 @@ class RestrictedForwarder:
 
         self.read_limit = read_limit
         self.write_limit = write_limit
+
+        self._send_lock = threading.Lock()
+        self._send_succeeded = {}
+        self._send_failed = {}
+        self.tg.add_update_handler('updateMessageSendSucceeded', self._on_message_send_succeeded)
+        self.tg.add_update_handler('updateMessageSendFailed', self._on_message_send_failed)
+
+    def _on_message_send_succeeded(self, update):
+        old_id = update.get('old_message_id')
+        msg = update.get('message') or {}
+        new_id = msg.get('id')
+        if old_id and new_id:
+            with self._send_lock:
+                self._send_succeeded[old_id] = new_id
+
+    def _on_message_send_failed(self, update):
+        old_id = update.get('old_message_id')
+        err = update.get('error') or {'message': 'Unknown send failure'}
+        if old_id:
+            with self._send_lock:
+                self._send_failed[old_id] = err
 
     def init_db(self):
         cursor = self.conn.cursor()
@@ -237,23 +258,32 @@ class RestrictedForwarder:
                 time.sleep(attempt)
         return None
 
+    def _pop_send_status(self, message_id):
+        with self._send_lock:
+            if message_id in self._send_failed:
+                return 'failed', self._send_failed.pop(message_id)
+            if message_id in self._send_succeeded:
+                return 'succeeded', self._send_succeeded.pop(message_id)
+        return None, None
+
     def wait_for_delivery(self, chat_id, message_ids, is_text=False):
         """
-        Wait until sent messages are fully delivered.
-        Uses is_uploading_completed for accurate completion detection.
+        Wait until sent messages are confirmed delivered by Telegram servers.
+        Returns (True, {temp_id: server_id}) on full success, or (False, partial_resolved) on failure/timeout.
         """
         if isinstance(message_ids, int):
             message_ids = [message_ids]
 
-        timeout = 20 if is_text else 1800
-        post_complete_grace = 10  # seconds to wait after 100% overall progress
+        timeout = 30 if is_text else 1800
+        post_complete_grace = 120  # seconds to wait for server confirmation after 100% upload
 
         start_time = time.time()
         delivered_ids = set()
+        resolved_ids = {}
         last_uploaded = {}
         known_totals = {}
         final_uploaded = {}
-        hundred_percent_since = None  # timestamp when overall progress hit 100%
+        hundred_percent_since = None
 
         def extract_file_info(msg):
             content = msg.get("content", {})
@@ -261,21 +291,21 @@ class RestrictedForwarder:
 
             file_obj = None
             if ctype == "messagePhoto":
-                sizes = content.get("photo", {}).get("sizes", [])
+                sizes = (content.get("photo") or {}).get("sizes") or []
                 if sizes:
                     file_obj = sizes[-1].get("photo")
             elif ctype == "messageVideo":
-                file_obj = content.get("video", {}).get("video")
+                file_obj = (content.get("video") or {}).get("video")
             elif ctype == "messageAnimation":
-                file_obj = content.get("animation", {}).get("animation")
+                file_obj = (content.get("animation") or {}).get("animation")
             elif ctype == "messageAudio":
-                file_obj = content.get("audio", {}).get("audio")
+                file_obj = (content.get("audio") or {}).get("audio")
             elif ctype == "messageDocument":
-                file_obj = content.get("document", {}).get("document")
+                file_obj = (content.get("document") or {}).get("document")
             elif ctype == "messageVoiceNote":
-                file_obj = content.get("voice_note", {}).get("voice")
+                file_obj = (content.get("voice_note") or {}).get("voice")
             elif ctype == "messageVideoNote":
-                file_obj = content.get("video_note", {}).get("video")
+                file_obj = (content.get("video_note") or {}).get("video")
 
             if not file_obj:
                 return None, 0
@@ -284,11 +314,22 @@ class RestrictedForwarder:
         while time.time() - start_time < timeout:
             total_uploaded = 0
             total_size = 0
-            active_mid = None
 
             for mid in message_ids:
                 if mid in delivered_ids:
                     total_uploaded += final_uploaded.get(mid, 0)
+                    total_size += known_totals.get(mid, 0)
+                    continue
+
+                status, payload = self._pop_send_status(mid)
+                if status == 'failed':
+                    print(f"\n❌ Failed {mid}: {payload}")
+                    return False, resolved_ids
+                if status == 'succeeded':
+                    resolved_ids[mid] = payload
+                    delivered_ids.add(mid)
+                    final_uploaded[mid] = known_totals.get(mid, 0)
+                    total_uploaded += final_uploaded[mid]
                     total_size += known_totals.get(mid, 0)
                     continue
 
@@ -299,13 +340,26 @@ class RestrictedForwarder:
                 r.wait()
 
                 if r.error or not r.update:
+                    status, payload = self._pop_send_status(mid)
+                    if status == 'failed':
+                        print(f"\n❌ Failed {mid}: {payload}")
+                        return False, resolved_ids
+                    if status == 'succeeded':
+                        resolved_ids[mid] = payload
+                        delivered_ids.add(mid)
+                        final_uploaded[mid] = known_totals.get(mid, 0)
+                        total_uploaded += final_uploaded[mid]
+                        total_size += known_totals.get(mid, 0)
+                        continue
+                    total_size += known_totals.get(mid, 0)
                     continue
 
                 msg = r.update
                 state = msg.get("sending_state")
 
-                # Delivered via state change
+                # Confirmed delivered on server
                 if state is None:
+                    resolved_ids[mid] = msg.get("id", mid)
                     delivered_ids.add(mid)
                     if mid in known_totals:
                         final_uploaded[mid] = known_totals[mid]
@@ -316,9 +370,7 @@ class RestrictedForwarder:
                 # Failed
                 if state.get("@type") == "messageSendingStateFailed":
                     print(f"\n❌ Failed {mid}: {state.get('error')}")
-                    delivered_ids.add(mid)
-                    final_uploaded[mid] = 0
-                    continue
+                    return False, resolved_ids
 
                 # Still sending
                 if not is_text:
@@ -341,6 +393,9 @@ class RestrictedForwarder:
                             )
                             known_totals[mid] = max(known_totals.get(mid, 0), size)
 
+                            if upload_completed and known_totals[mid] > 0:
+                                uploaded = known_totals[mid]
+
                             # Smooth transient zeroes
                             if uploaded == 0 and mid in last_uploaded:
                                 uploaded = last_uploaded[mid]
@@ -349,14 +404,6 @@ class RestrictedForwarder:
 
                             total_uploaded += uploaded
                             total_size += known_totals[mid]
-
-                            # Mark delivered if upload fully completed (via flag or byte count)
-                            if upload_completed or (size > 0 and uploaded >= size):
-                                delivered_ids.add(mid)
-                                final_uploaded[mid] = size
-                            else:
-                                if active_mid is None:
-                                    active_mid = mid
                     else:
                         total_size += known_totals.get(mid, 0)
                 else:
@@ -368,7 +415,7 @@ class RestrictedForwarder:
 
             if not is_text:
                 if total_size > 0:
-                    pct = int(total_uploaded * 100 / total_size) if total_size > 0 else 0
+                    pct = min(100, int(total_uploaded * 100 / total_size))
                     print(
                         f"\r📤 Progress: {current_item}/{total} items. "
                         f"Active: {pct:3d}% "
@@ -376,17 +423,12 @@ class RestrictedForwarder:
                         end="", flush=True
                     )
 
-                    # Detect when overall progress is 100% but not all delivered
                     if pct >= 100 and completed < total:
                         if hundred_percent_since is None:
                             hundred_percent_since = time.time()
                         elif time.time() - hundred_percent_since >= post_complete_grace:
-                            # Force delivery of remaining items
-                            for mid in message_ids:
-                                if mid not in delivered_ids:
-                                    print(f"\n   ⏳ Force‑delivering {mid} after {post_complete_grace}s at 100%")
-                                    delivered_ids.add(mid)
-                                    final_uploaded[mid] = known_totals.get(mid, 0)
+                            print(f"\n⚠️ Timed out waiting for server confirmation after 100% upload ({completed}/{total})")
+                            return False, resolved_ids
                     else:
                         hundred_percent_since = None
                 else:
@@ -395,12 +437,12 @@ class RestrictedForwarder:
             if completed == total:
                 if not is_text:
                     print(f"\r📤 Progress: {total}/{total} items. (Completed)                            ")
-                return True
+                return True, resolved_ids
 
             time.sleep(0.5)
 
         print(f"\n⚠️ Timeout waiting for delivery ({len(delivered_ids)}/{len(message_ids)})")
-        return False
+        return False, resolved_ids
 
     def _prepare_temp_file(self, src_msg_id, original_path, prefix="msg"):
         """ Copies file to temp folder with unique name and verifies size """
@@ -432,10 +474,99 @@ class RestrictedForwarder:
             print(f"   ❌ Error copying file: {e}")
             return None
 
-    def get_input_file(self, src_msg_id, file_id, timeout=120, prefix="msg"):
-        """ Sequential download with path display and improved progress """
-        # Initial getFile to obtain file info and local path (may be incomplete)
-        r = self.tg.call_method('getFile', {'file_id': file_id})
+    @staticmethod
+    def _extract_file_ids(msg):
+        content = msg.get('content', {})
+        ctype = content.get('@type')
+        fid = None
+        thumb_fid = None
+        if ctype == 'messagePhoto':
+            sizes = (content.get('photo') or {}).get('sizes') or []
+            if sizes:
+                fid = (sizes[-1].get('photo') or {}).get('id')
+        elif ctype == 'messageVideo':
+            v = content.get('video') or {}
+            fid = (v.get('video') or {}).get('id')
+            thumb = v.get('thumbnail') or {}
+            thumb_fid = (thumb.get('file') or {}).get('id')
+        elif ctype == 'messageAnimation':
+            a = content.get('animation') or {}
+            fid = (a.get('animation') or {}).get('id')
+            thumb = a.get('thumbnail') or {}
+            thumb_fid = (thumb.get('file') or {}).get('id')
+        elif ctype == 'messageAudio':
+            aud = content.get('audio') or {}
+            fid = (aud.get('audio') or {}).get('id')
+        elif ctype == 'messageDocument':
+            doc = content.get('document') or {}
+            fid = (doc.get('document') or {}).get('id')
+            thumb = doc.get('thumbnail') or {}
+            thumb_fid = (thumb.get('file') or {}).get('id')
+        elif ctype == 'messageSticker':
+            st = content.get('sticker') or {}
+            fid = (st.get('sticker') or {}).get('id')
+        elif ctype == 'messageVoiceNote':
+            vn = content.get('voice_note') or {}
+            fid = (vn.get('voice') or {}).get('id')
+        elif ctype == 'messageVideoNote':
+            vn = content.get('video_note') or {}
+            fid = (vn.get('video') or {}).get('id')
+        return fid, thumb_fid
+
+    def _refresh_message_file_id(self, src_msg_id, is_thumbnail=False, force_server_refresh=False):
+        if force_server_refresh:
+            hist = self.tg.call_method('getChatHistory', {
+                'chat_id': self.source_id,
+                'from_message_id': src_msg_id,
+                'offset': -1,
+                'limit': 3
+            })
+            hist.wait()
+
+        r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': src_msg_id})
+        r.wait()
+        if r.error or not r.update:
+            return None
+        fid, thumb_fid = self._extract_file_ids(r.update)
+        return thumb_fid if is_thumbnail else fid
+
+    def _start_download_with_retry(self, src_msg_id, file_id, is_thumbnail=False):
+        current_file_id = file_id
+        for attempt in range(1, 4):
+            res = self.tg.call_method('downloadFile', {
+                'file_id': current_file_id,
+                'priority': 32,
+                'offset': 0,
+                'limit': 0,
+                'synchronous': False
+            })
+            res.wait()
+            if not res.error:
+                return current_file_id, True
+
+            err_obj = res.error_info if hasattr(res, 'error_info') else res.error
+            err_str = str(err_obj)
+            print(f"\n   ⚠️ downloadFile error for msg {src_msg_id} (attempt {attempt}/3): {err_str}")
+
+            m = re.search(r'retry after\s+(\d+)', err_str, re.IGNORECASE)
+            if m or '429' in err_str:
+                wait_s = min(int(m.group(1)) + 1, 60) if m else 5
+                time.sleep(wait_s)
+                continue
+
+            refreshed = self._refresh_message_file_id(
+                src_msg_id, is_thumbnail=is_thumbnail, force_server_refresh=True
+            )
+            if refreshed:
+                current_file_id = refreshed
+            time.sleep(attempt)
+
+        return current_file_id, False
+
+    def get_input_file(self, src_msg_id, file_id, timeout=480, prefix="msg", is_thumbnail=False):
+        """ Sequential download with flood-wait backoff, stall recovery, and TDLib completion checks """
+        current_file_id = file_id
+        r = self.tg.call_method('getFile', {'file_id': current_file_id})
         r.wait()
         if r.error:
             if isinstance(r.error, dict) and r.error.get('code') == 404:
@@ -447,141 +578,224 @@ class RestrictedForwarder:
         file_info = r.update
         local = file_info.get('local', {})
         path = local.get('path', '')
-        total_size = file_info.get('size', 0)
-        remote_name = file_info.get('remote', {}).get('unique_id', file_id)
+        total_size = max(file_info.get('size', 0), file_info.get('expected_size', 0))
+        remote_name = (file_info.get('remote') or {}).get('unique_id') or current_file_id
 
-        # Show the expected download path if known
         if path:
             print(f"⬇️ Downloading {remote_name} ({self._format_size(total_size)}) to {path}")
         else:
             print(f"⬇️ Downloading {remote_name} ({self._format_size(total_size)})")
 
-        # If already completed and path exists, use it directly
-        if local.get('is_completed') and path and os.path.exists(path):
+        # TDLib uses 'is_downloading_completed' in localFile
+        if local.get('is_downloading_completed') and path and os.path.exists(path):
             res = self._prepare_temp_file(src_msg_id, path, prefix=prefix)
             if res:
                 print(f"   📁 Using cached file: {res}")
                 return res
 
-        # Start download asynchronously
-        self.tg.call_method('downloadFile', {
-            'file_id': file_id,
-            'priority': 32,
-            'synchronous': False
-        })
+        current_file_id, started = self._start_download_with_retry(
+            src_msg_id, current_file_id, is_thumbnail=is_thumbnail
+        )
+        if not started:
+            return None
+
+        stall_timeout = timeout
+        max_timeout = timeout if is_thumbnail else max(timeout, 3600)
+        # Allow TDLib's internal NetQueryDelayer (~60-70s for FLOOD_WAIT) to finish before intervening
+        active_stall_interval = 20 if is_thumbnail else 90
+        backoff_schedule = (2, 5, 10, 15) if is_thumbnail else (12, 25, 45, 60)
 
         start = time.time()
+        last_progress_time = start
+        last_recovery_time = start
+        inactive_since = None
+        last_progress_bytes = -1
         last_pct = -1
-        while time.time() - start < timeout:
-            r = self.tg.call_method('getFile', {'file_id': file_id})
+        last_printed_bytes = -1
+        recoveries = 0
+
+        while time.time() - start < max_timeout:
+            r = self.tg.call_method('getFile', {'file_id': current_file_id})
             r.wait()
-            if r.error:
+            if r.error or not r.update:
+                err_msg = r.error_info if hasattr(r, 'error_info') else r.error
+                print(f"\n❌ getFile error during download for msg {src_msg_id}: {err_msg}")
                 break
 
             f = r.update
+            total_size = max(total_size, f.get('size', 0), f.get('expected_size', 0))
             loc = f.get('local', {})
             downloaded = loc.get('downloaded_size', 0)
-            cur_path = loc.get('path', path)
-            completed = loc.get('is_completed', False)
+            prefix_size = loc.get('downloaded_prefix_size', 0)
+            cur_path = loc.get('path', '') or path
+            completed = loc.get('is_downloading_completed', False)
+            is_active = loc.get('is_downloading_active', False)
+            can_download = loc.get('can_be_downloaded', True)
 
-            if completed or (total_size > 0 and downloaded >= total_size):
+            if completed:
                 if cur_path and os.path.exists(cur_path):
                     res = self._prepare_temp_file(src_msg_id, cur_path, prefix=prefix)
                     if res:
                         print(f"\n   📁 Saved to: {res}")
                         return res
-                # If path missing, retry download
-                self.tg.call_method('downloadFile', {
-                    'file_id': file_id,
-                    'priority': 32,
-                    'synchronous': False
-                })
+                # Completed flag set but file path missing/unreadable; reset and re-download
+                recoveries += 1
+                if recoveries > 3:
+                    print(f"\n❌ Completed file unreadable for msg {src_msg_id}: {cur_path}")
+                    return None
+                self.tg.call_method('cancelDownloadFile', {'file_id': current_file_id, 'only_if_pending': False}).wait()
+                self.tg.call_method('deleteFile', {'file_id': current_file_id}).wait()
+                refreshed = self._refresh_message_file_id(
+                    src_msg_id, is_thumbnail=is_thumbnail, force_server_refresh=True
+                )
+                if refreshed:
+                    current_file_id = refreshed
+                current_file_id, started = self._start_download_with_retry(
+                    src_msg_id, current_file_id, is_thumbnail=is_thumbnail
+                )
+                if not started:
+                    return None
+                last_recovery_time = time.time()
                 time.sleep(1)
                 continue
 
+            progress_bytes = max(downloaded, prefix_size)
+            now = time.time()
+            if progress_bytes > last_progress_bytes:
+                last_progress_bytes = progress_bytes
+                last_progress_time = now
+                recoveries = 0
+
             if total_size > 0:
-                pct = int(downloaded * 100 / total_size)
+                pct = min(100, int(downloaded * 100 / total_size))
                 if pct != last_pct:
-                    # Show progress with the current path (if changed)
                     print(
                         f"\r⬇️ {remote_name}: {pct:3d}%  ({self._format_size(downloaded)}/{self._format_size(total_size)})",
                         end="", flush=True)
                     last_pct = pct
+            elif downloaded != last_printed_bytes:
+                print(
+                    f"\r⬇️ {remote_name}: {self._format_size(downloaded)} downloaded",
+                    end="", flush=True)
+                last_printed_bytes = downloaded
+
+            if is_active:
+                inactive_since = None
+            elif inactive_since is None:
+                inactive_since = now
+
+            stall_elapsed = now - last_progress_time
+            if stall_elapsed >= stall_timeout:
+                print(
+                    f"\n⚠️ Download stalled for msg {src_msg_id} after {int(stall_elapsed)}s "
+                    f"({self._format_size(downloaded)}/{self._format_size(total_size)}, "
+                    f"active={is_active}, can_download={can_download})"
+                )
+                return None
+
+            inactive_long_enough = inactive_since is not None and (now - inactive_since >= 3)
+            active_stalled = is_active and (now - last_recovery_time >= active_stall_interval) and (stall_elapsed >= active_stall_interval)
+
+            if (not can_download) or inactive_long_enough or active_stalled:
+                if now - last_recovery_time >= 5:
+                    recoveries += 1
+                    if recoveries > 4:
+                        print(
+                            f"\n⚠️ Giving up download for msg {src_msg_id} after {recoveries - 1} recovery attempts "
+                            f"({self._format_size(downloaded)}/{self._format_size(total_size)}, "
+                            f"active={is_active}, can_download={can_download})"
+                        )
+                        return None
+
+                    cooldown = backoff_schedule[min(recoveries - 1, len(backoff_schedule) - 1)]
+                    print(
+                        f"\n   🔄 Recovering download for msg {src_msg_id} (attempt {recoveries}/4, "
+                        f"{self._format_size(downloaded)}/{self._format_size(total_size)}, "
+                        f"active={is_active}); cooling down {cooldown}s..."
+                    )
+                    self.tg.call_method('cancelDownloadFile', {
+                        'file_id': current_file_id,
+                        'only_if_pending': False
+                    }).wait()
+
+                    # Clear partial TDLib cache only if bytes were written and either stuck at 100% or failing repeatedly
+                    if downloaded > 0 and (recoveries >= 3 or (total_size > 0 and downloaded >= total_size)):
+                        self.tg.call_method('deleteFile', {'file_id': current_file_id}).wait()
+                        last_progress_bytes = -1
+
+                    time.sleep(cooldown)
+
+                    refreshed = self._refresh_message_file_id(
+                        src_msg_id, is_thumbnail=is_thumbnail, force_server_refresh=True
+                    )
+                    if refreshed:
+                        current_file_id = refreshed
+
+                    current_file_id, started = self._start_download_with_retry(
+                        src_msg_id, current_file_id, is_thumbnail=is_thumbnail
+                    )
+                    if not started:
+                        return None
+                    last_recovery_time = time.time()
+                    inactive_since = None
+
             time.sleep(0.5)
 
-        print()  # newline after progress
+        print(f"\n⚠️ Download max timeout reached for msg {src_msg_id}")
         return None
 
-    def build_message_content(self, src_msg_id, skip_download=False):
-        """ Re-fetches message and prepares inputMessageContent including thumbnails """
+    def _build_message_content_with_status(self, src_msg_id, skip_download=False):
+        """ Re-fetches message and prepares (status, inputMessageContent) """
         r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': src_msg_id})
         r.wait()
         if r.error or not r.update:
-            return None
+            err_code = r.error.get('code') if isinstance(r.error, dict) else None
+            if err_code == 404:
+                return 'skip', None
+            return 'download_failed', None
 
         msg = r.update
         content = msg.get('content', {})
         ctype = content.get('@type')
 
-        if not ctype or not ctype.startswith('message'): return None
+        if not ctype or not ctype.startswith('message'):
+            return 'skip', None
         skip_types = {'messageChatSetTTL', 'messageCustomService', 'messageGameScore'}
-        if ctype in skip_types: return None
+        if ctype in skip_types:
+            return 'skip', None
 
-        fid = None
-        thumb_fid = None
-        try:
-            if ctype == 'messagePhoto':
-                fid = content['photo']['sizes'][-1]['photo']['id']
-            elif ctype == 'messageVideo':
-                v = content['video']
-                fid = v['video']['id']
-                if 'thumbnail' in v: thumb_fid = v['thumbnail']['file']['id']
-            elif ctype == 'messageAnimation':
-                a = content['animation']
-                fid = a['animation']['id']
-                if 'thumbnail' in a: thumb_fid = a['thumbnail']['file']['id']
-            elif ctype == 'messageAudio':
-                fid = content['audio']['audio']['id']
-            elif ctype == 'messageDocument':
-                doc = content['document']
-                fid = doc['document']['id']
-                if 'thumbnail' in doc: thumb_fid = doc['thumbnail']['file']['id']
-            elif ctype == 'messageSticker':
-                fid = content['sticker']['sticker']['id']
-            elif ctype == 'messageVoiceNote':
-                fid = content['voice_note']['voice']['id']
-            elif ctype == 'messageVideoNote':
-                fid = content['video_note']['video']['id']
-        except:
-            pass
+        fid, thumb_fid = self._extract_file_ids(msg)
 
         local_path = None
         if fid and not skip_download:
-            local_path = self.get_input_file(src_msg_id, fid)
-            if not local_path: return None
+            local_path = self.get_input_file(src_msg_id, fid, is_thumbnail=False)
+            if not local_path:
+                return 'download_failed', None
 
         thumb_path = None
         if thumb_fid and not skip_download:
-            # Short timeout for thumbnail
-            thumb_path = self.get_input_file(src_msg_id, thumb_fid, timeout=30, prefix="thumb")
+            # Short timeout for thumbnail (optional)
+            thumb_path = self.get_input_file(src_msg_id, thumb_fid, timeout=30, prefix="thumb", is_thumbnail=True)
 
         raw_cap = content.get('caption') or {}
         caption = {'@type': 'formattedText', 'text': raw_cap.get('text', '').strip(),
                    'entities': raw_cap.get('entities') or []}
 
         if ctype == 'messageText':
-            return {'@type': 'inputMessageText', 'text': content['text']}
+            return 'ok', {'@type': 'inputMessageText', 'text': content['text']}
 
-        if not local_path and not skip_download: return None
+        if not local_path and not skip_download:
+            return 'skip', None
 
         file_input = {'@type': 'inputFileLocal', 'path': local_path} if local_path else None
         thumb_input = {'@type': 'inputThumbnail',
                        'thumbnail': {'@type': 'inputFileLocal', 'path': thumb_path}} if thumb_path else None
 
-        if ctype == 'messagePhoto': return {'@type': 'inputMessagePhoto', 'photo': file_input, 'caption': caption}
+        if ctype == 'messagePhoto':
+            return 'ok', {'@type': 'inputMessagePhoto', 'photo': file_input, 'caption': caption}
         if ctype == 'messageVideo':
             v = content['video']
-            return {
+            return 'ok', {
                 '@type': 'inputMessageVideo', 'video': file_input, 'caption': caption,
                 'thumbnail': thumb_input,
                 'width': v.get('width', 0), 'height': v.get('height', 0), 'duration': v.get('duration', 0),
@@ -589,26 +803,32 @@ class RestrictedForwarder:
             }
         if ctype == 'messageAnimation':
             a = content['animation']
-            return {
+            return 'ok', {
                 '@type': 'inputMessageAnimation', 'animation': file_input, 'caption': caption,
                 'thumbnail': thumb_input,
                 'width': a.get('width', 0), 'height': a.get('height', 0), 'duration': a.get('duration', 0)
             }
         if ctype == 'messageAudio':
             aud = content['audio']
-            return {'@type': 'inputMessageAudio', 'audio': file_input, 'caption': caption,
+            return 'ok', {'@type': 'inputMessageAudio', 'audio': file_input, 'caption': caption,
                     'duration': aud.get('duration', 0), 'title': aud.get('title', ''),
                     'performer': aud.get('performer', '')}
         if ctype == 'messageVoiceNote':
             vn = content['voice_note']
-            return {'@type': 'inputMessageVoiceNote', 'voice_note': file_input, 'caption': caption,
+            return 'ok', {'@type': 'inputMessageVoiceNote', 'voice_note': file_input, 'caption': caption,
                     'duration': vn.get('duration', 0), 'waveform': vn.get('waveform', '')}
         if ctype == 'messageVideoNote':
             vn = content['video_note']
-            return {'@type': 'inputMessageVideoNote', 'video_note': file_input, 'caption': caption,
+            return 'ok', {'@type': 'inputMessageVideoNote', 'video_note': file_input, 'caption': caption,
                     'duration': vn.get('duration', 0), 'length': vn.get('length', 0)}
-        if ctype == 'messageSticker': return {'@type': 'inputMessageSticker', 'sticker': file_input}
-        return {'@type': 'inputMessageDocument', 'document': file_input, 'thumbnail': thumb_input, 'caption': caption}
+        if ctype == 'messageSticker':
+            return 'ok', {'@type': 'inputMessageSticker', 'sticker': file_input}
+        return 'ok', {'@type': 'inputMessageDocument', 'document': file_input, 'thumbnail': thumb_input, 'caption': caption}
+
+    def build_message_content(self, src_msg_id, skip_download=False):
+        """ Re-fetches message and prepares inputMessageContent including thumbnails """
+        _, imc = self._build_message_content_with_status(src_msg_id, skip_download=skip_download)
+        return imc
 
     def replicate_message(self, src_msg_id):
         r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': src_msg_id})
@@ -632,15 +852,17 @@ class RestrictedForwarder:
             return None
 
         target_id = res.update.get('id')
-        if self.wait_for_delivery(self.target_id, target_id, is_text=(imc['@type'] == 'inputMessageText')):
+        ok, resolved = self.wait_for_delivery(self.target_id, target_id, is_text=(imc['@type'] == 'inputMessageText'))
+        if ok:
+            final_target_id = resolved.get(target_id, target_id)
             cursor = self.conn.cursor()
             cursor.execute(
                 'UPDATE messages SET target_msg_id = ? WHERE source_msg_id = ? AND chat_pair = ?',
-                (target_id, src_msg_id, self.chat_pair_key)
+                (final_target_id, src_msg_id, self.chat_pair_key)
             )
             self.conn.commit()
-            print(f"   ✅ Recorded: {src_msg_id} -> {target_id}")
-            return target_id
+            print(f"   ✅ Recorded: {src_msg_id} -> {final_target_id}")
+            return final_target_id
 
         if imc['@type'] == 'inputMessageText':
             text_value = ((imc.get('text') or {}).get('text') or '').strip()
@@ -659,19 +881,23 @@ class RestrictedForwarder:
     def send_album(self, src_ids):
         print(f"📚 Sending album of {len(src_ids)} items")
 
-        # Build input contents, keeping track of which source IDs are included
         items = []
         sent_src_ids = []
+        skipped_src_ids = []
         album_caption = None
-        for i, sid in enumerate(src_ids):
+        for sid in src_ids:
             r = self.tg.call_method('getMessage', {'chat_id': self.source_id, 'message_id': sid})
             r.wait()
-            ctype = r.update.get('content', {}).get('@type', 'unknown') if not r.error else "unknown"
+            ctype = r.update.get('content', {}).get('@type', 'unknown') if not r.error and r.update else "unknown"
             print(f"→ Processing {sid} ({ctype}) [Album member]")
 
-            imc = self.build_message_content(sid)
-            if not imc:
-                print(f"   ⚠️ Skipping {sid} – could not build content")
+            status, imc = self._build_message_content_with_status(sid)
+            if status == 'download_failed':
+                print(f"❌ Aborting album: failed to download item {sid} (will not send partial album)")
+                return None
+            if status == 'skip' or not imc:
+                print(f"   ⚠️ Skipping unavailable/unsupported album item {sid}")
+                skipped_src_ids.append(sid)
                 continue
 
             if 'caption' in imc:
@@ -687,6 +913,14 @@ class RestrictedForwarder:
             sent_src_ids.append(sid)
 
         if not items:
+            if skipped_src_ids:
+                cursor = self.conn.cursor()
+                for sid in skipped_src_ids:
+                    cursor.execute(
+                        'UPDATE messages SET target_msg_id = -1 WHERE source_msg_id = ? AND chat_pair = ?',
+                        (sid, self.chat_pair_key)
+                    )
+                self.conn.commit()
             print("❌ No valid items to send in album")
             return None
 
@@ -711,24 +945,34 @@ class RestrictedForwarder:
             print(f"⚠️ Mismatch: sent {len(sent_src_ids)} items, received {len(msgs)} messages")
 
         target_ids = [m['id'] for m in msgs]
-        if self.wait_for_delivery(self.target_id, target_ids):
-            cursor = self.conn.cursor()
-            for idx, sid in enumerate(sent_src_ids):
-                if idx < len(msgs):
-                    tid = msgs[idx]['id']
-                else:
-                    # Fallback (should rarely happen)
-                    tid = msgs[-1]['id'] if msgs else 0
-                cursor.execute(
-                    'UPDATE messages SET target_msg_id = ? WHERE source_msg_id = ? AND chat_pair = ?',
-                    (tid, sid, self.chat_pair_key)
-                )
-                print(f"   ✅ Recorded: {sid} -> {tid}")
-            self.conn.commit()
-            return msgs[0]['id']
-        return None
+        ok, resolved = self.wait_for_delivery(self.target_id, target_ids)
+        if not ok:
+            cleanup_ids = list(dict.fromkeys(list(resolved.values()) + target_ids))
+            if cleanup_ids:
+                print(f"♻️ Cleaning up {len(cleanup_ids)} failed/partial album messages")
+                self.delete_target_messages(cleanup_ids)
+            return None
+
+        cursor = self.conn.cursor()
+        first_real_id = resolved.get(msgs[0]['id'], msgs[0]['id'])
+        for idx, sid in enumerate(sent_src_ids):
+            temp_tid = msgs[idx]['id'] if idx < len(msgs) else msgs[-1]['id']
+            tid = resolved.get(temp_tid, temp_tid)
+            cursor.execute(
+                'UPDATE messages SET target_msg_id = ? WHERE source_msg_id = ? AND chat_pair = ?',
+                (tid, sid, self.chat_pair_key)
+            )
+            print(f"   ✅ Recorded: {sid} -> {tid}")
+        for sid in skipped_src_ids:
+            cursor.execute(
+                'UPDATE messages SET target_msg_id = -1 WHERE source_msg_id = ? AND chat_pair = ?',
+                (sid, self.chat_pair_key)
+            )
+        self.conn.commit()
+        return first_real_id
 
     def delete_target_messages(self, message_ids):
+        message_ids = list(dict.fromkeys(mid for mid in (message_ids or []) if mid and mid > 0))
         if not message_ids:
             return True
 
@@ -871,6 +1115,7 @@ class RestrictedForwarder:
         print(f"Unsent messages in DB: {len(rows)}")
 
         sent_count = 0
+        processed_albums = set()
         i = 0
         while i < len(rows) and (self.write_limit == 0 or sent_count < self.write_limit):
             src_id, raw_json = rows[i]
@@ -887,41 +1132,43 @@ class RestrictedForwarder:
             album_id = str(msg.get("media_album_id", "0"))
 
             if album_id != "0":
-                group = [src_id]
                 j = i + 1
-
                 while j < len(rows):
-                    next_id, next_raw = rows[j]
+                    _, next_raw = rows[j]
                     next_msg = json.loads(next_raw)
-
                     next_album = str(next_msg.get("media_album_id", "0"))
-
                     if next_album == album_id:
-                        group.append(next_id)
                         j += 1
                     else:
                         break
+
+                if album_id in processed_albums:
+                    i = j
+                    continue
+                processed_albums.add(album_id)
 
                 cursor.execute(
                     'SELECT source_msg_id, target_msg_id FROM messages WHERE chat_pair=? AND media_album_id=? ORDER BY source_msg_id ASC',
                     (self.chat_pair_key, album_id)
                 )
                 album_rows = cursor.fetchall()
-                full_group = [sid for sid, _ in album_rows]
-                sent_target_ids = [tid for _, tid in album_rows if tid > 0]
-                unsent_count = sum(1 for _, tid in album_rows if tid == 0)
+                full_group = [sid for sid, tid in album_rows if tid >= 0]
+                sent_target_ids = list(dict.fromkeys(tid for _, tid in album_rows if tid > 0))
+                unsent_group = [sid for sid, tid in album_rows if tid == 0]
 
-                if sent_target_ids and unsent_count:
+                if sent_target_ids and unsent_group:
                     print(f"♻️ Partial album {album_id}: deleting {len(sent_target_ids)} sent items and retrying full album")
                     if not self.delete_target_messages(sent_target_ids):
                         i = j
                         continue
                     cursor.execute(
-                        'UPDATE messages SET target_msg_id = 0 WHERE chat_pair=? AND media_album_id=?',
+                        'UPDATE messages SET target_msg_id = 0 WHERE chat_pair=? AND media_album_id=? AND target_msg_id > 0',
                         (self.chat_pair_key, album_id)
                     )
                     self.conn.commit()
                     group = full_group
+                else:
+                    group = unsent_group
 
                 print(f"📚 Album {album_id}: {len(group)} items")
 
